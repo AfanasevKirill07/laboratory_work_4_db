@@ -1,51 +1,36 @@
-"""Задание 3, второй механизм: оптимистичная блокировка (compare-and-set).
+"""create_order уровня вашего ДЗ, с защитой от конкуренции.
 
-Блокировок на чтение нет. Решение принимается по старым значениям, а запись
-проходит только если строка не изменилась (UPDATE ... WHERE balance = old).
-Иначе транзакция откатывается, перечитывает данные и пробует снова.
-Вторая покупка в итоге честно получает InsufficientFundsError.
+Задание 2: строка пользователя блокируется SELECT ... FOR UPDATE.
+Задание 4: строка товара блокируется тем же способом. Защита баланса не
+закрывала склад: два разных покупателя блокировали две разные строки
+пользователей и одну и ту же строку товара не блокировали вовсе.
+
+Порядок блокировок фиксирован: сначала пользователь, потом товар. Так две
+транзакции не могут встать друг на друга в обратном порядке (deadlock).
 """
-from sqlalchemy import update
+from sqlalchemy import select
 from models import User, Product, Order
 
 class OutOfStockError(Exception): pass
 class InsufficientFundsError(Exception): pass
 
-class _Conflict(Exception):
-    """Строку успели изменить между чтением и записью."""
-
-MAX_ATTEMPTS = 20
-
 def create_order(session, user_id, product_id):
-    for _ in range(MAX_ATTEMPTS):
-        try:
-            with session.begin():
-                user = session.get(User, user_id)
-                if user is None:
-                    raise LookupError("Пользователь не найден")
-                product = session.get(Product, product_id)
-                if product is None:
-                    raise LookupError("Товар не найден")
-                price = product.price
-                if product.stock <= 0:
-                    raise OutOfStockError("Товара нет в наличии")
-                if user.balance < price:
-                    raise InsufficientFundsError("Недостаточно средств")
-                old_balance, old_stock = user.balance, product.stock
-                r1 = session.execute(
-                    update(User)
-                    .where(User.id == user_id, User.balance == old_balance)
-                    .values(balance=old_balance - price)
-                    .execution_options(synchronize_session=False))
-                r2 = session.execute(
-                    update(Product)
-                    .where(Product.id == product_id, Product.stock == old_stock)
-                    .values(stock=old_stock - 1)
-                    .execution_options(synchronize_session=False))
-                if r1.rowcount != 1 or r2.rowcount != 1:
-                    raise _Conflict()
-                session.add(Order(user_id=user_id, product_id=product_id, amount=price))
-            return
-        except _Conflict:
-            continue
-    raise RuntimeError("Слишком много конфликтов записи")
+    with session.begin():
+        user = session.execute(
+            select(User).where(User.id == user_id).with_for_update()
+        ).scalar_one_or_none()
+        if user is None:
+            raise LookupError("Пользователь не найден")
+        product = session.execute(
+            select(Product).where(Product.id == product_id).with_for_update()
+        ).scalar_one_or_none()
+        if product is None:
+            raise LookupError("Товар не найден")
+        price = product.price
+        if product.stock <= 0:
+            raise OutOfStockError("Товара нет в наличии")
+        if user.balance < price:
+            raise InsufficientFundsError("Недостаточно средств")
+        user.balance -= price
+        product.stock -= 1
+        session.add(Order(user_id=user_id, product_id=product_id, amount=price))
